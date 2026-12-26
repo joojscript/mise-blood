@@ -1,78 +1,121 @@
---- Returns download information for a specific version
---- Documentation: https://mise.jdx.dev/tool-plugin-development.html#preinstall-hook
---- @param ctx {version: string, runtimeVersion: string} Context
---- @return table Version and download information
+local REPOSITORY = "anomalyco/blood"
+
+local function normalize_arch(arch)
+    arch = arch:lower()
+    if arch == "amd64" or arch == "x86_64" or arch == "x64" then
+        return "x86_64"
+    end
+    if arch == "arm64" or arch == "aarch64" then
+        return "arm64"
+    end
+    return nil
+end
+
+local function artifact_for(version)
+    local os_name = RUNTIME.osType:lower()
+    local arch = normalize_arch(RUNTIME.archType)
+    local target
+    local extension = ".tar.gz"
+
+    if (os_name == "darwin" or os_name == "macos") and arch == "arm64" then
+        target = "macos-arm64"
+    elseif os_name == "linux" and arch == "x86_64" then
+        target = "linux-x86_64"
+    elseif os_name == "linux" and arch == "arm64" then
+        target = "linux-arm64"
+    elseif os_name == "windows" and arch == "x86_64" then
+        target = "windows-x86_64"
+        extension = ".zip"
+    else
+        error(
+            "Blood does not publish a toolchain for "
+                .. RUNTIME.osType
+                .. "/"
+                .. RUNTIME.archType
+                .. ". Supported targets: macOS arm64, Linux x86_64, Linux arm64, and Windows x86_64"
+        )
+    end
+
+    return "blood-" .. version .. "-" .. target .. extension
+end
+
+local function release_asset(version, artifact)
+    local http = require("http")
+    local json = require("json")
+    local api_url = "https://api.github.com/repos/" .. REPOSITORY .. "/releases/tags/v" .. version
+    local resp, err = http.get({ url = api_url })
+
+    if err ~= nil then
+        error("Failed to fetch Blood release v" .. version .. ": " .. err)
+    end
+    if resp.status_code ~= 200 then
+        error("GitHub API returned status " .. resp.status_code .. " for Blood v" .. version .. ": " .. resp.body)
+    end
+
+    local release = json.decode(resp.body)
+    if release.draft then
+        error("Blood v" .. version .. " is a draft release")
+    end
+
+    for _, asset in ipairs(release.assets or {}) do
+        if asset.name == artifact then
+            return asset
+        end
+    end
+
+    error("Blood v" .. version .. " does not provide " .. artifact)
+end
+
+local function checksum_from_manifest(version, artifact)
+    local http = require("http")
+    local url = "https://github.com/" .. REPOSITORY .. "/releases/download/v" .. version .. "/SHA256SUMS.txt"
+    local resp, err = http.get({ url = url })
+
+    if err ~= nil then
+        error("Failed to fetch checksums for Blood v" .. version .. ": " .. err)
+    end
+    if resp.status_code ~= 200 then
+        error("Failed to fetch checksums for Blood v" .. version .. ": HTTP " .. resp.status_code)
+    end
+
+    for line in resp.body:gmatch("[^\r\n]+") do
+        local digest, filename = line:match("^(%x+)%s+%*?(.-)%s*$")
+        if filename ~= nil then
+            filename = filename:gsub("^%./", "")
+        end
+        if filename == artifact and #digest == 64 then
+            return digest:lower()
+        end
+    end
+
+    error("SHA256SUMS.txt has no valid checksum for " .. artifact)
+end
+
+local function asset_checksum(asset, version, artifact)
+    if type(asset.digest) == "string" then
+        local digest = asset.digest:match("^sha256:(%x+)$")
+        if digest ~= nil and #digest == 64 then
+            return digest:lower()
+        end
+    end
+    return checksum_from_manifest(version, artifact)
+end
+
+--- Selects and verifies the official Blood release archive for this platform.
+--- @param ctx PreInstallCtx
+--- @return PreInstallResult
 function PLUGIN:PreInstall(ctx)
-    local version = ctx.version
-    -- ctx.runtimeVersion contains the full version string if needed
+    local version = ctx.version:gsub("^v", "")
+    if not version:match("^%d+%.%d+%.%d+$") then
+        error("Invalid Blood version '" .. ctx.version .. "': expected X.Y.Z")
+    end
 
-    -- Example 1: Simple binary download
-    -- local url = "https://github.com/<GITHUB_USER>/<GITHUB_REPO>/releases/download/v" .. version .. "/<TOOL>-linux-amd64"
-
-    -- Example 2: Platform-specific binary
-    -- local platform = get_platform() -- Uncomment the helper function below
-    -- local url = "https://github.com/<GITHUB_USER>/<GITHUB_REPO>/releases/download/v" .. version .. "/<TOOL>-" .. platform
-
-    -- Example 3: Archive (tar.gz, zip) - mise will extract automatically
-    -- local url = "https://github.com/<GITHUB_USER>/<GITHUB_REPO>/releases/download/v" .. version .. "/<TOOL>-" .. version .. "-linux-amd64.tar.gz"
-
-    -- Example 4: Raw file from repository
-    -- local url = "https://raw.githubusercontent.com/<GITHUB_USER>/<GITHUB_REPO>/" .. version .. "/bin/<TOOL>"
-
-    -- Replace with your actual download URL pattern
-    local url = "https://example.com/<TOOL>/releases/download/" .. version .. "/<TOOL>"
-
-    -- Optional: Fetch checksum for verification
-    -- local sha256 = fetch_checksum(version) -- Implement if checksums are available
+    local artifact = artifact_for(version)
+    local asset = release_asset(version, artifact)
 
     return {
         version = version,
-        url = url,
-        -- sha256 = sha256, -- Optional but recommended for security
-        note = "Downloading <TOOL> " .. version,
-        -- addition = { -- Optional: download additional components
-        --     {
-        --         name = "component",
-        --         url = "https://example.com/component.tar.gz"
-        --     }
-        -- }
+        url = asset.browser_download_url,
+        sha256 = asset_checksum(asset, version, artifact),
     }
 end
-
--- Helper function for platform detection (uncomment and modify as needed)
---[[
-local function get_platform()
-    -- RUNTIME object is provided by mise/vfox
-    -- RUNTIME.osType: "Windows", "Linux", "Darwin"
-    -- RUNTIME.archType: "amd64", "386", "arm64", etc.
-
-    local os_name = RUNTIME.osType:lower()
-    local arch = RUNTIME.archType
-
-    -- Map to your tool's platform naming convention
-    -- Adjust these mappings based on how your tool names its releases
-    local platform_map = {
-        ["darwin"] = {
-            ["amd64"] = "darwin-amd64",
-            ["arm64"] = "darwin-arm64",
-        },
-        ["linux"] = {
-            ["amd64"] = "linux-amd64",
-            ["arm64"] = "linux-arm64",
-            ["386"] = "linux-386",
-        },
-        ["windows"] = {
-            ["amd64"] = "windows-amd64",
-            ["386"] = "windows-386",
-        }
-    }
-
-    local os_map = platform_map[os_name]
-    if os_map then
-        return os_map[arch] or "linux-amd64"  -- fallback
-    end
-
-    -- Default fallback
-    return "linux-amd64"
-end
---]]

@@ -1,52 +1,64 @@
---- Returns a list of available versions for the tool
---- Documentation: https://mise.jdx.dev/tool-plugin-development.html#available-hook
---- @param ctx {args: string[]} Context (args = user arguments)
---- @return table[] List of available versions
+local RELEASES_URL = "https://api.github.com/repos/anomalyco/blood/releases?per_page=100"
+
+local function header(headers, name)
+    for key, value in pairs(headers or {}) do
+        if key:lower() == name then
+            return value
+        end
+    end
+    return nil
+end
+
+local function next_page(headers)
+    local link = header(headers, "link")
+    if link == nil then
+        return nil
+    end
+    return link:match('<([^>]+)>;%s*rel="next"')
+end
+
+local function blood_version(tag)
+    if type(tag) ~= "string" then
+        return nil
+    end
+
+    local version = tag:gsub("^v", "")
+    if version:match("^%d+%.%d+%.%d+$") then
+        return version
+    end
+    return nil
+end
+
+--- Returns published Blood releases, newest first.
+--- @param ctx AvailableCtx
+--- @return AvailableVersion[]
 function PLUGIN:Available(ctx)
     local http = require("http")
     local json = require("json")
-
-    -- Example 1: GitHub Tags API (most common)
-    -- Replace <GITHUB_USER>/<GITHUB_REPO> with your tool's repository
-    local repo_url = "https://api.github.com/repos/<GITHUB_USER>/<GITHUB_REPO>/tags"
-
-    -- Example 2: GitHub Releases API (for tools that use GitHub releases)
-    -- local repo_url = "https://api.github.com/repos/<GITHUB_USER>/<GITHUB_REPO>/releases"
-
-    -- For api.github.com requests, mise attaches a configured GitHub token automatically.
-    -- Do not read tokens or construct Authorization headers in the plugin. See README.md
-    -- for the supported private-repository setup.
-    local resp, err = http.get({
-        url = repo_url,
-    })
-
-    if err ~= nil then
-        error("Failed to fetch versions: " .. err)
-    end
-    if resp.status_code ~= 200 then
-        error("GitHub API returned status " .. resp.status_code .. ": " .. resp.body)
-    end
-
-    local tags = json.decode(resp.body)
     local result = {}
+    --- @type string|nil
+    local url = RELEASES_URL
 
-    -- Process tags/releases
-    for _, tag_info in ipairs(tags) do
-        local version = tag_info.name
+    while url ~= nil do
+        local resp, err = http.get({ url = url })
+        if err ~= nil then
+            error("Failed to fetch Blood releases: " .. err)
+        end
+        if resp.status_code ~= 200 then
+            error("GitHub API returned status " .. resp.status_code .. ": " .. resp.body)
+        end
 
-        -- Clean up version string (remove 'v' prefix if present)
-        -- version = version:gsub("^v", "")
+        for _, release in ipairs(json.decode(resp.body)) do
+            local version = blood_version(release.tag_name)
+            if not release.draft and not release.prerelease and version ~= nil then
+                table.insert(result, {
+                    version = version,
+                    created_at = release.published_at or release.created_at,
+                })
+            end
+        end
 
-        -- For releases API, you might want:
-        -- local version = tag_info.tag_name:gsub("^v", "")
-        -- local is_prerelease = tag_info.prerelease or false
-        -- local note = is_prerelease and "pre-release" or nil
-
-        table.insert(result, {
-            version = version,
-            note = nil, -- Optional: "latest", "lts", "pre-release", etc.
-            -- addition = {} -- Optional: additional tools/components
-        })
+        url = next_page(resp.headers)
     end
 
     return result

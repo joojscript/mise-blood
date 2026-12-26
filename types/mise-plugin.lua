@@ -31,6 +31,7 @@ ARCH_TYPE = ""
 ---@field note? string Optional note about the version
 ---@field rolling? boolean If true, this is a rolling release (e.g. "nightly")
 ---@field checksum? string Checksum for detecting changes in rolling releases
+---@field created_at? string RFC 3339 release publication time
 
 ---@class AvailableCtx
 ---@field args string[]
