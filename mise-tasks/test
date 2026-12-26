@@ -1,18 +1,43 @@
 #!/usr/bin/env bash
-#MISE description="Run plugin tests - install and execute tool"
+#MISE description="Run end-to-end plugin tests in isolated mise directories"
 set -euo pipefail
 
-mise plugin link --force <TOOL> .
-mise cache clear
-mise install <TOOL>@1.0.0
+version="${BLOOD_TEST_VERSION:-0.0.23}"
+plugin_root=$(pwd -P)
+test_root=$(mktemp -d "${TMPDIR:-/tmp}/mise-blood-test.XXXXXX")
+trap 'rm -rf "$test_root"' EXIT
 
-# Capture and display the output while also verifying it
-output=$(mise exec "<TOOL>@1.0.0" -- "<TOOL>" --version)
-echo "<TOOL> output: $output"
+export MISE_DATA_DIR="$test_root/data"
+export MISE_CACHE_DIR="$test_root/cache"
+export MISE_STATE_DIR="$test_root/state"
+export MISE_CONFIG_DIR="$test_root/config"
+export MISE_GLOBAL_CONFIG_FILE="$test_root/config/config.toml"
+export MISE_NO_CONFIG=1
 
-if echo "$output" | grep -q '<TOOL>@1.0.0'; then
-    echo "✓ Tests passed"
-else
-    echo "✗ Test failed: expected version <TOOL>@1.0.0"
+mise plugin link --force blood "$plugin_root"
+mise cache clear blood
+
+# Disable mise's release-age filter so an explicitly selected test release is
+# visible immediately after Blood publishes it.
+available=$(MISE_FETCH_REMOTE_VERSIONS_CACHE=0 MISE_MINIMUM_RELEASE_AGE=0 mise ls-remote blood)
+if ! grep -qx "$version" <<<"$available"; then
+    printf 'Blood %s was not returned by mise ls-remote\n' "$version" >&2
     exit 1
 fi
+
+mise install "blood@$version"
+output=$(mise exec "blood@$version" -- blood --version)
+printf 'blood output: %s\n' "$output"
+
+if ! grep -q "^blood $version" <<<"$output"; then
+    printf 'Expected blood %s, got: %s\n' "$version" "$output" >&2
+    exit 1
+fi
+
+mise uninstall "blood@$version"
+if mise where "blood@$version" >/dev/null 2>&1; then
+    printf 'blood %s is still installed after uninstall\n' "$version" >&2
+    exit 1
+fi
+
+printf 'Plugin install, execution, and uninstall tests passed\n'
